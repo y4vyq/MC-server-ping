@@ -2,12 +2,14 @@ import socket
 import json
 import struct
 from io import BytesIO
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Union, Generator
 import time
 import random
 from contextlib import contextmanager
 import logging
 import ipaddress
+from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
 
 from dns import DNSQuery
 
@@ -32,7 +34,6 @@ class ProtocolError(MinecraftPingerError):
 class MinecraftPinger:
     """
     Minecraft Java 版服务器列表 Ping 工具
-    自动 SRV 记录解析（支持加权随机选择），支持 IPv4 和 IPv6 连接
     """
 
     # Minecraft 协议常量
@@ -54,8 +55,7 @@ class MinecraftPinger:
         enable_ping: bool = True,
         dns_query: Optional[DNSQuery] = None,
         enable_srv: bool = True,
-        force_srv: bool = False,
-        SQL_db:bool = True     #后续添加缓存
+        force_srv: bool = False
     ):
         """
         初始化 Minecraft Pinger
@@ -551,29 +551,125 @@ class MinecraftPinger:
             parts.append(f" {motd_first_line}")
         return " | ".join(parts)
 
+    # --------------------- 新增：并发批量查询 ---------------------
+    @staticmethod
+    def query_multiple(
+        servers: List[Dict[str, Any]],
+        max_workers: int = 10,
+        timeout: float = 5.0,
+        retries: int = 2,
+        enable_ping: bool = True,
+        dns_servers: Optional[List[str]] = None
+    ) -> Generator[Dict[str, Any], None, None]:
+        """
+        批量并发查询多个 Minecraft 服务器，每完成一个立即 yield 出去
 
-# ------------------- 简单使用示例 -------------------
+        :param servers: 服务器信息列表，每项为 dict，可包含：
+            - host (str): 服务器地址（必填）
+            - port (int): 端口，默认 25565
+            - protocol_version (int): 协议版本，默认 775
+            - id / name (any): 调用者用来标识该服务器的数据，会原样返回
+        :param max_workers: 最大并发线程数
+        :param timeout: 每个服务器的连接超时（秒）
+        :param retries: 重试次数
+        :param enable_ping: 是否测量 Ping
+        :param dns_servers: 自定义 DNS 服务器列表，为空则使用系统默认
+        :yield: 每完成一个查询，yield 一个结果字典，格式：
+            {
+                "status": 1,           # 1 表示该服务器查询已完成
+                "host": "原始host",
+                "port": 原始端口,
+                "identifier": 调用者传入的 id 或整个原始 dict,
+                "result": {            # MinecraftPinger.query() 的返回结果
+                    "success": True/False,
+                    ...
+                }
+            }
+        """
+        # 自定义 DNS（如果需要）
+        dns = DNSQuery(dns_servers=dns_servers) if dns_servers else None
+
+        def _query_one(server_info):
+            """单次查询工作线程"""
+            host = server_info["host"]
+            port = server_info.get("port", 25565)
+            protocol = server_info.get("protocol_version", 775)
+
+            pinger = MinecraftPinger(
+                host=host,
+                port=port,
+                protocol_version=protocol,
+                timeout=timeout,
+                retries=retries,
+                enable_ping=enable_ping,
+                dns_query=dns,
+            )
+            result = pinger.query()
+
+            return {
+                "status": 1,
+                "host": host,
+                "port": port,
+                "identifier": server_info.get("id", server_info),  # 保留原始标识
+                "result": result,
+            }
+
+        # 使用 Queue 收集已完成的任务，避免顺序阻塞
+        finished_queue = Queue()
+        total = len(servers)
+
+        def worker(server):
+            try:
+                finished_queue.put(_query_one(server))
+            except Exception as e:
+                # 极端异常也包装成完成状态
+                finished_queue.put({
+                    "status": 1,
+                    "host": server.get("host", "unknown"),
+                    "port": server.get("port", 25565),
+                    "identifier": server.get("id", server),
+                    "result": {
+                        "success": False,
+                        "error": f"内部异常: {e}",
+                        "host": server.get("host", "unknown"),
+                        "port": server.get("port", 25565),
+                    }
+                })
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # 一次性提交所有任务
+            for s in servers:
+                executor.submit(worker, s)
+
+            # 按完成顺序从队列取出，直到取出 total 个结果
+            for _ in range(total):
+                yield finished_queue.get()
+
+
+# ------------------- 使用示例 -------------------
 if __name__ == "__main__":
-    # 使用自定义 DNS 服务器（可选）
+    # 单个服务器查询示例
+    print("=== 单个服务器查询 ===")
     custom_dns = DNSQuery(dns_servers=['1.1.1.1', '8.8.8.8'])
     pinger = MinecraftPinger("mc.hypixel.net", dns_query=custom_dns)
-
-    print("正在查询服务器...")
     result = pinger.query()
     if result["success"]:
-        print(" 服务器在线")
-        print(f"  实际连接: {result['resolved_host']}:{result['resolved_port']}")
-        print(f"  版本: {result['version_name']} (协议 {result['protocol']})")
-        print(f"  玩家: {result['online_players']}/{result['max_players']}")
-        print(f"  描述: {result['description']}")
-        if result.get("ping"):
-            print(f"  延迟: {result['ping']} ms")
-        if result.get("player_sample"):
-            players = [p["name"] for p in result['player_sample'][:10]]
-            print(f"  在线玩家: {', '.join(players)}")
-        if result.get("mod_info"):
-            print(f"  模组信息: {result['mod_info']}")
-        
-        print(f"\n  状态: {pinger.get_status_string()}")
+        print(f" {result['version_name']} | {result['online_players']}/{result['max_players']} | {result.get('ping', '?')}ms")
     else:
-        print(f"❌ 查询失败: {result['error']}")
+        print(f" 查询失败: {result['error']}")
+
+    # 并发批量查询示例
+    print("\n=== 并发批量查询（实时返回） ===")
+    servers_to_query = [
+        {"host": "mc.hypixel.net", "id": "Hypixel"},
+        {"host": "play.minemen.club", "id": "Minemen"},
+        {"host": "us.mineplex.com", "id": "Mineplex"},
+    ]
+
+    for done in MinecraftPinger.query_multiple(servers_to_query, max_workers=5):
+        identifier = done["identifier"]
+        res = done["result"]
+        if res["success"]:
+            print(f" {identifier}: {res['version_name']} | {res['online_players']}/{res['max_players']} | {res.get('ping', '?')}ms")
+        else:
+            print(f" {identifier}: {res.get('error', 'unknown error')}")
