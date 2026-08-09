@@ -268,7 +268,7 @@ for domain, records in results.items():
 1. **协议版本**：默认使用 Minecraft 协议（775），旧版本服务器可能需要调整 `protocol_version`
 2. **防火墙**：确保目标服务器端口（默认 25565）可访问
 3. **SRV 解析**：仅对域名生效，IP 地址直接连接
-4. **HTML页面**：只是一个简单实现，不建议直接部署或暴露外网
+4. **HTML页面**：一个web详细示例。如果要部署到公网建议做些修改。
 
 ## License
 
