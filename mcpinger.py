@@ -2,6 +2,7 @@ import socket
 import json
 import struct
 from io import BytesIO
+from io import StringIO
 from typing import Optional, Dict, Any, List, Union, Generator
 import time
 import random
@@ -10,6 +11,7 @@ import logging
 import ipaddress
 from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
+import base64
 
 from dns import DNSQuery
 
@@ -17,18 +19,188 @@ logger = logging.getLogger(__name__)
 
 
 class MinecraftPingerError(Exception):
-    """Minecraft Pinger 基础异常类"""
-    pass
+    """
+    Minecraft Pinger 基础异常类
+
+    所有自定义异常（连接异常、协议解析异常等）的基类，
+    统一保存错误消息与附加的上下文字典，便于日志记录与错误上报。
+    """
+
+    #: 未传入消息时使用的默认错误描述
+    default_message: str = "Minecraft Pinger 发生未知错误"
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        details: Optional[Dict[str, Any]] = None
+    ):
+        """
+        初始化异常
+
+        Args:
+            message: 错误描述信息，为空时使用类的 default_message
+            details: 附加的上下文信息（如 host、port、阶段等），可被序列化上报
+        """
+        self.message = message or self.default_message
+        self.details: Dict[str, Any] = dict(details) if details else {}
+        super().__init__(self.message)
+
+    def __str__(self) -> str:
+        """返回可读的错误字符串，附带上下文信息"""
+        if self.details:
+            detail_str = ", ".join(f"{k}={v!r}" for k, v in self.details.items())
+            return f"{self.message} ({detail_str})"
+        return self.message
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.message!r}, details={self.details!r})"
+
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为字典，便于 JSON 上报或日志输出"""
+        return {
+            "type": type(self).__name__,
+            "message": self.message,
+            "details": dict(self.details),
+        }
 
 
 class ConnectionError(MinecraftPingerError):
-    """连接相关异常"""
-    pass
+    """
+    连接相关异常
+
+    用于描述建立连接、发送数据、接收数据过程中的失败
+    （连接超时、连接被拒绝、对端关闭连接、读写超时等）。
+    """
+
+    default_message: str = "无法建立或维持与服务器的连接"
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        stage: Optional[str] = None,
+        cause: Optional[BaseException] = None,
+        details: Optional[Dict[str, Any]] = None
+    ):
+        """
+        初始化连接异常
+
+        Args:
+            message: 错误描述信息
+            host: 目标主机地址
+            port: 目标端口
+            stage: 出错阶段，如 "connect"（建立连接）、"send"（发送）、"recv"（接收）
+            cause: 导致该异常的底层异常（socket 错误等）
+            details: 其他附加上下文信息
+        """
+        self.host = host
+        self.port = port
+        self.stage = stage
+        self.cause = cause
+
+        extra = dict(details) if details else {}
+        if host is not None:
+            extra.setdefault("host", host)
+        if port is not None:
+            extra.setdefault("port", port)
+        if stage is not None:
+            extra.setdefault("stage", stage)
+        if cause is not None:
+            extra.setdefault("cause", f"{type(cause).__name__}: {cause}")
+
+        self.target = f"{host}:{port}" if host else None
+        if self.target is not None:
+            extra.setdefault("target", self.target)
+
+        super().__init__(message, details=extra)
+
+    @property
+    def is_timeout(self) -> bool:
+        """是否由超时引起"""
+        if isinstance(self.cause, (TimeoutError, socket.timeout)):
+            return True
+        return "超时" in self.message or "timeout" in self.message.lower()
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data["details"].update({
+            "host": self.host,
+            "port": self.port,
+            "stage": self.stage,
+            "is_timeout": self.is_timeout,
+        })
+        return data
 
 
 class ProtocolError(MinecraftPingerError):
-    """协议解析相关异常"""
-    pass
+    """
+    协议解析相关异常
+
+    用于描述 Minecraft 协议层的数据异常
+    （VarInt 格式错误、数据包长度非法、数据不完整、JSON 解析失败等）。
+    """
+
+    default_message: str = "Minecraft 协议数据解析失败"
+
+    #: raw_data 在 details 中保留的最大字节数
+    MAX_RAW_PREVIEW = 32
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        stage: Optional[str] = None,
+        packet_id: Optional[int] = None,
+        raw_data: Optional[Union[bytes, bytearray, str]] = None,
+        details: Optional[Dict[str, Any]] = None
+    ):
+        """
+        初始化协议异常
+
+        Args:
+            message: 错误描述信息
+            stage: 出错阶段，如 "varint"（VarInt 解码）、"packet"（数据包读取）、
+                   "json"（状态响应解析）、"ping"（Ping/Pong）、"resource"（资源/模组信息解析）
+            packet_id: 相关的数据包 ID
+            raw_data: 相关的原始数据片段，用于排查问题
+            details: 其他附加上下文信息
+        """
+        self.stage = stage
+        self.packet_id = packet_id
+        self.raw_data = raw_data
+
+        extra = dict(details) if details else {}
+        if stage is not None:
+            extra.setdefault("stage", stage)
+        if packet_id is not None:
+            extra.setdefault("packet_id", f"0x{packet_id:02X}" if isinstance(packet_id, int) else packet_id)
+        if raw_data is not None:
+            if isinstance(raw_data, (bytes, bytearray)):
+                preview = bytes(raw_data[:self.MAX_RAW_PREVIEW])
+                extra.setdefault("raw_data", preview.hex())
+                extra.setdefault("raw_size", len(raw_data))
+            else:
+                extra.setdefault("raw_data", raw_data)
+
+        super().__init__(message, details=extra)
+
+    @property
+    def truncated_data(self) -> Optional[bytes]:
+        """返回截断后的原始字节数据，便于调试"""
+        if isinstance(self.raw_data, (bytes, bytearray)):
+            return bytes(self.raw_data[:self.MAX_RAW_PREVIEW])
+        return None
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = super().to_dict()
+        data["details"].update({
+            "stage": self.stage,
+            "packet_id": self.packet_id,
+        })
+        return data
 
 
 class MinecraftPinger:
@@ -324,6 +496,107 @@ class MinecraftPinger:
             return json.loads(json_bytes.decode('utf-8'))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             raise ProtocolError(f"Invalid JSON response: {e}")
+        
+    def _decode_optimized(self, d: str) -> bytes:
+        """将 Forge 的 UTF-16 优化字符串还原为原始字节流"""
+        if len(d) < 2:
+            return b""
+        
+        # 前两个字符拼出原始数据的总长度（15位一组）
+        size = ord(d[0]) | (ord(d[1]) << 15)
+        
+        buf = bytearray()
+        value = 0
+        bits = 0
+        
+        # 从第三个字符开始，每个字符贡献 15 位
+        for char in d[2:]:
+            value |= (ord(char) & 0x7FFF) << bits
+            bits += 15
+            while bits >= 8:
+                buf.append(value & 0xFF)
+                value >>= 8
+                bits -= 8
+            if len(buf) >= size:
+                break
+        
+        # 处理剩余不足 8 位的尾巴
+        while len(buf) < size:
+            buf.append(value & 0xFF)
+            value >>= 8
+            bits -= 8
+        
+        return bytes(buf[:size])
+    
+    def _parse_forge_mods(self, d: str) -> list[dict]:
+        """解码 d 字段，返回 mod 列表 [{"modid": ..., "version": ...}, ...]"""
+        data = self._decode_optimized(d)
+        offset = 0
+        
+        # 1. 读取 truncated (bool，占1字节)
+        if offset >= len(data):
+            return []
+        _truncated = data[offset] != 0
+        offset += 1
+        
+        # 2. 读取 mod 数量 (unsigned short，大端序，2字节)
+        if offset + 2 > len(data):
+            return []
+        mod_count = int.from_bytes(data[offset:offset+2], "big")
+        offset += 2
+        
+        mods = []
+        for _ in range(mod_count):
+            # 每个 mod 开头有一个 VarInt 标志位：最低位为 1 表示“忽略版本号”
+            flags, offset = self._read_varint_from_bytes(data, offset)
+            ignore_version = (flags & 0x01) != 0
+            channel_count = flags >> 1  # 高位是 channel 数量
+            
+            # 读取 modid
+            modid, offset = self._read_utf_from_bytes(data, offset)
+            
+            # 读取版本号（除非标志位说忽略）
+            if ignore_version:
+                version = "IGNORE_SERVER_ONLY"
+            else:
+                version, offset = self._read_utf_from_bytes(data, offset)
+            
+            # 跳过该 mod 关联的 channel 列表（每个 channel：名字+版本+required 布尔值）
+            for _ in range(channel_count):
+                _, offset = self._read_utf_from_bytes(data, offset)  # channel 名
+                _, offset = self._read_utf_from_bytes(data, offset)  # channel 版本
+                offset += 1  # required (bool，1字节)
+            
+            mods.append({"modid": modid, "version": version})
+        
+        return mods
+
+
+    def _read_varint_from_bytes(self, data: bytes, offset: int) -> tuple[int, int]:
+        """从字节流中读取 VarInt，返回 (值, 新偏移量)"""
+        value = 0
+        shift = 0
+        while True:
+            if offset >= len(data):
+                raise ProtocolError("VarInt 数据不完整")
+            b = data[offset]
+            offset += 1
+            value |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+            if shift >= 32:
+                raise ProtocolError("VarInt 过大")
+        return value, offset
+
+
+    def _read_utf_from_bytes(self, data: bytes, offset: int) -> tuple[str, int]:
+        """从字节流中读取带 VarInt 长度前缀的 UTF-8 字符串"""
+        length, offset = self._read_varint_from_bytes(data, offset)
+        end = offset + length
+        if end > len(data):
+            raise ProtocolError("字符串长度超出数据范围")
+        return data[offset:end].decode("utf-8"), end
 
     def _build_result(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """从原始 JSON 构建标准化结果"""
@@ -367,7 +640,22 @@ class MinecraftPinger:
         if "modinfo" in data:
             result["mod_info"] = data["modinfo"]
         if "forgeData" in data:
-            result["mod_info"] = data["forgeData"]
+            forge = data["forgeData"]
+            d = forge.pop("d", None)          # 先取出并删掉原始 d
+            if d:
+                try:
+                    raw_bytes = self._decode_optimized(d)          # 还原成二进制
+                    forge["d_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+                except Exception as e:
+                    logger.debug(f"Forge d 字段 base64 转换失败: {e}")
+                    forge["d_base64"] = None
+
+                try:
+                    forge["mods"] = self._parse_forge_mods(d)      # 顺便解出 mod 列表
+                except Exception as e:
+                    logger.debug(f"Forge mod 列表解码失败: {e}")
+
+            result["mod_info"] = forge
 
         return result
 
