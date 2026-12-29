@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 import concurrent.futures
 
-from mc_pinger import MinecraftPinger
+from mcpinger import MinecraftPinger
 from dns import DNSQuery
 
 # ==================== 配置类 ====================
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 # ==================== Minecraft Pinger 连接池 ====================
 class AsyncMinecraftPingerPool:
-    """异步 Minecraft Pinger 连接池"""
+    """异步 Minecraft Pinger 连接池（优化版）"""
     
     def __init__(self, max_workers: int = None, timeout: float = None):
         self.max_workers = max_workers or Config.MAX_WORKERS
@@ -164,7 +164,8 @@ class AsyncMinecraftPingerPool:
         """获取统计信息（包含 DNS 缓存统计）"""
         stats = self._stats.copy()
         stats['cache_size'] = len(self._cache)
-        
+    
+        # ✅ 使用标准公式：hits / (hits + misses)
         total = stats['cache_hits'] + stats['cache_misses']
         stats['cache_hit_rate'] = f"{(stats['cache_hits'] / max(1, total) * 100):.1f}%"
     
@@ -330,7 +331,7 @@ class StaticFileManager:
 
 # ==================== HTTP 服务器 ====================
 class AsyncMinecraftQueryServer:
-    """异步 Minecraft 查询服务器"""
+    """异步 Minecraft 查询服务器（优化版）"""
     
     def __init__(self, host: str = None, port: int = None, max_workers: int = None):
         self.host = host or Config.HOST
